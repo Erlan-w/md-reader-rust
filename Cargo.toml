@@ -1,6 +1,6 @@
 [package]
 name = "md-reader"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "A fast, native Markdown reader with Mermaid diagram support"
 authors = ["Erlan-w"]
