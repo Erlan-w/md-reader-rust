@@ -1,0 +1,48 @@
+# Build artifacts (Rust)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Release packaging outputs (dibuat ulang oleh GitHub Actions)
+/dist-pkg/
+/artifacts/
+md-reader-*.zip
+md-reader-*.tar.gz
+
+# Jangan abaikan Cargo.lock (penting untuk reproducible build & cache GitHub Actions)
+# dan jangan abaikan src/dist/ (dibutuhkan oleh release workflow)
+
+# File rahasia & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets.*
+credentials.*
+
+# File log & sementara
+*.log
+*.tmp
+*.bak
+*~
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*.sublime-workspace
+*.sublime-project
+
+# File sistem operasi
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
