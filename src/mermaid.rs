@@ -517,10 +517,7 @@ fn compute_flowchart_layout(graph: &Flowchart) -> (Vec<NodeLayout>, f32, f32) {
         })
         .collect();
 
-    let mut total_w = 0.0_f32;
-    let mut total_h = 0.0_f32;
-
-    if !graph.dir.is_horizontal() {
+    let (total_w, total_h) = if !graph.dir.is_horizontal() {
         let max_row_w = layers
             .iter()
             .map(|row| {
@@ -529,12 +526,12 @@ fn compute_flowchart_layout(graph: &Flowchart) -> (Vec<NodeLayout>, f32, f32) {
             })
             .fold(0.0_f32, f32::max);
 
-        total_w = (max_row_w + pad * 2.0).max(260.0);
+        let w = (max_row_w + pad * 2.0).max(260.0);
         let mut y = pad;
         for row in &layers {
             let row_w: f32 = row.iter().map(|&i| widths[i]).sum::<f32>()
                 + gap_cross * (row.len().saturating_sub(1) as f32);
-            let mut x = (total_w - row_w) * 0.5;
+            let mut x = (w - row_w) * 0.5;
             for &i in row {
                 positions[i].x = x;
                 positions[i].y = y;
@@ -542,19 +539,19 @@ fn compute_flowchart_layout(graph: &Flowchart) -> (Vec<NodeLayout>, f32, f32) {
             }
             y += node_h + gap_main;
         }
-        total_h = y - gap_main + pad;
+        (w, y - gap_main + pad)
     } else {
         let max_col_h = layers
             .iter()
             .map(|col| col.len() as f32 * node_h + gap_cross * (col.len().saturating_sub(1) as f32))
             .fold(0.0_f32, f32::max);
 
-        total_h = (max_col_h + pad * 2.0).max(120.0);
+        let h = (max_col_h + pad * 2.0).max(120.0);
         let mut x = pad;
         for col in &layers {
             let col_w = col.iter().map(|&i| widths[i]).fold(96.0_f32, f32::max);
             let col_h = col.len() as f32 * node_h + gap_cross * (col.len().saturating_sub(1) as f32);
-            let mut y = (total_h - col_h) * 0.5;
+            let mut y = (h - col_h) * 0.5;
             for &i in col {
                 positions[i].x = x + (col_w - widths[i]) * 0.5;
                 positions[i].y = y;
@@ -562,8 +559,8 @@ fn compute_flowchart_layout(graph: &Flowchart) -> (Vec<NodeLayout>, f32, f32) {
             }
             x += col_w + gap_main;
         }
-        total_w = x - gap_main + pad;
-    }
+        (x - gap_main + pad, h)
+    };
 
     (positions, total_w, total_h)
 }
