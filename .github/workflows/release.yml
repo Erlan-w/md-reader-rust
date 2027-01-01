@@ -42,9 +42,8 @@ jobs:
 
       - name: Package artifact
         run: |
-          mkdir dist-pkg\dist
+          mkdir dist-pkg
           copy target\x86_64-pc-windows-msvc\release\md-reader.exe dist-pkg\
-          copy src\dist\mermaid.min.js dist-pkg\dist\
           Compress-Archive -Path dist-pkg\* -DestinationPath md-reader-windows-x86_64.zip
         shell: pwsh
 
@@ -64,13 +63,16 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            pkg-config \
-            libssl-dev
+            clang \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libvulkan1 \
+            pkg-config
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -92,9 +94,8 @@ jobs:
 
       - name: Package artifact
         run: |
-          mkdir -p dist-pkg/dist
+          mkdir -p dist-pkg
           cp target/x86_64-unknown-linux-gnu/release/md-reader dist-pkg/
-          cp src/dist/mermaid.min.js dist-pkg/dist/
           tar -czf md-reader-linux-x86_64.tar.gz -C dist-pkg .
 
       - uses: actions/upload-artifact@v4
@@ -131,12 +132,11 @@ jobs:
 
       - name: Create universal binary with lipo
         run: |
-          mkdir -p dist-pkg/dist
+          mkdir -p dist-pkg
           lipo -create \
             target/aarch64-apple-darwin/release/md-reader \
             target/x86_64-apple-darwin/release/md-reader \
             -output dist-pkg/md-reader
-          cp src/dist/mermaid.min.js dist-pkg/dist/
           tar -czf md-reader-macos-universal.tar.gz -C dist-pkg .
 
       - uses: actions/upload-artifact@v4

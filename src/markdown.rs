@@ -1,23 +1,88 @@
-/// markdown.rs — Fast Markdown → HTML renderer using pulldown-cmark.
-///
-/// Features implemented:
-///   • Headings H1-H6 with auto-generated anchor IDs
-///   • Tables, blockquotes, lists, inline code, fenced code blocks
-///   • Mermaid diagram extraction → <div class="mermaid">…</div>
-///   • Syntax highlighting wrapper (highlight.js picks it up at runtime)
-///   • Word count (computed on raw text before HTML conversion)
+/// markdown.rs — Fast Markdown → AST block parser for native GPUI rendering.
+use std::ops::Range;
 
-use pulldown_cmark::{
-    CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
-};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Render Markdown text to an HTML fragment.
-/// Returns `(html_string, word_count)`.
-pub fn render(input: &str) -> (String, usize) {
-    let word_count = count_words(input);
+/// Parsed Markdown document ready for native rendering in GPUI.
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub blocks: Vec<Block>,
+    pub toc: Vec<TocItem>,
+    pub word_count: usize,
+    pub read_time: usize,
+}
 
-    // Pre-process: extract ```mermaid blocks, replace with unique placeholders.
-    let (processed, mermaid_blocks) = extract_mermaid(input);
+#[derive(Clone, Debug)]
+pub struct TocItem {
+    pub level: u8,
+    pub title: String,
+    pub block_index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum Block {
+    Heading {
+        level: u8,
+        text: StyledSpanText,
+    },
+    Paragraph(StyledSpanText),
+    CodeBlock {
+        lang: String,
+        code: String,
+        is_mermaid: bool,
+    },
+    BlockQuote(Vec<Block>),
+    List {
+        ordered: bool,
+        start: u64,
+        items: Vec<ListItem>,
+    },
+    Table {
+        headers: Vec<StyledSpanText>,
+        rows: Vec<Vec<StyledSpanText>>,
+    },
+    Rule,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListItem {
+    pub checked: Option<bool>,
+    pub content: StyledSpanText,
+    pub children: Vec<Block>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StyledSpanText {
+    pub text: String,
+    pub spans: Vec<InlineSpan>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineSpan {
+    pub range: Range<usize>,
+    pub kind: SpanKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum SpanKind {
+    Bold,
+    Italic,
+    Code,
+    Strikethrough,
+    Link,
+}
+
+/// Parse raw Markdown text into a structured `Document`.
+pub fn parse(input: &str) -> Document {
+    let word_count = input
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .count();
+    let read_time = if word_count == 0 {
+        0
+    } else {
+        (word_count as f64 / 200.0).ceil() as usize
+    };
 
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -26,195 +91,388 @@ pub fn render(input: &str) -> (String, usize) {
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
 
-    let parser = Parser::new_ext(&processed, options);
+    let events: Vec<Event<'_>> = Parser::new_ext(input, options).collect();
+    let mut pos = 0;
+    let mut toc = Vec::new();
+    let blocks = parse_blocks(&events, &mut pos, &mut Some(&mut toc), None);
 
-    // We post-process events to:
-    //   1. Add `id` attributes to headings (for TOC anchor links)
-    //   2. Wrap fenced code blocks in <pre><code class="language-X">
-    let mut html_output = String::with_capacity(processed.len() * 3 / 2);
-    let mut heading_counter: usize = 0;
-    let mut current_heading_level: Option<HeadingLevel> = None;
-    let mut current_heading_text = String::new();
-    let mut in_code_block = false;
-    let mut code_lang = String::new();
-    let mut code_content = String::new();
+    Document {
+        blocks,
+        toc,
+        word_count,
+        read_time,
+    }
+}
 
-    for event in parser {
-        match event {
-            // ── Heading start ──────────────────────────────────────────────
-            Event::Start(Tag::Heading { level, id, classes, .. }) => {
-                current_heading_level = Some(level);
-                current_heading_text.clear();
+fn parse_blocks(
+    events: &[Event<'_>],
+    pos: &mut usize,
+    toc: &mut Option<&mut Vec<TocItem>>,
+    stop_at: Option<&TagEnd>,
+) -> Vec<Block> {
+    let mut blocks = Vec::new();
 
-                let tag = heading_tag(level);
-                let anchor_id = id
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("heading-{}", heading_counter));
-                heading_counter += 1;
+    while *pos < events.len() {
+        if let Some(end_tag) = stop_at {
+            if let Event::End(tag) = &events[*pos] {
+                if std::mem::discriminant(tag) == std::mem::discriminant(end_tag) {
+                    *pos += 1;
+                    break;
+                }
+            }
+        }
 
-                let class_str = if classes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" class=\"{}\"", classes.join(" "))
-                };
-                html_output.push_str(&format!(
-                    "<{tag} id=\"{anchor_id}\"{class_str}>"
-                ));
+        match &events[*pos] {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let lvl = heading_level_num(*level);
+                *pos += 1;
+                let text = parse_inline(events, pos, &TagEnd::Heading(*level));
+                let block_index = blocks.len();
+                if lvl <= 4 {
+                    if let Some(toc_vec) = toc.as_deref_mut() {
+                        toc_vec.push(TocItem {
+                            level: lvl,
+                            title: text.text.clone(),
+                            block_index,
+                        });
+                    }
+                }
+                blocks.push(Block::Heading { level: lvl, text });
             }
 
-            // ── Heading end ────────────────────────────────────────────────
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(level) = current_heading_level.take() {
-                    html_output.push_str(&format!("</{}>", heading_tag(level)));
+            Event::Start(Tag::Paragraph) => {
+                *pos += 1;
+                let text = parse_inline(events, pos, &TagEnd::Paragraph);
+                if !text.text.is_empty() {
+                    blocks.push(Block::Paragraph(text));
                 }
             }
 
-            // ── Fenced code block start ────────────────────────────────────
             Event::Start(Tag::CodeBlock(kind)) => {
-                in_code_block = true;
-                code_content.clear();
-                code_lang = match &kind {
-                    CodeBlockKind::Fenced(lang) => lang.to_string(),
+                let lang = match kind {
+                    CodeBlockKind::Fenced(l) => l.to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };
+                *pos += 1;
+                let mut code = String::new();
+                while *pos < events.len() {
+                    match &events[*pos] {
+                        Event::End(TagEnd::CodeBlock) => {
+                            *pos += 1;
+                            break;
+                        }
+                        Event::Text(t) | Event::Code(t) => {
+                            code.push_str(t);
+                            *pos += 1;
+                        }
+                        _ => {
+                            *pos += 1;
+                        }
+                    }
+                }
+                let trimmed = code.trim_end_matches('\n').to_string();
+                let is_mermaid = lang.eq_ignore_ascii_case("mermaid");
+                blocks.push(Block::CodeBlock {
+                    lang,
+                    code: trimmed,
+                    is_mermaid,
+                });
             }
 
-            // ── Fenced code block end ──────────────────────────────────────
-            Event::End(TagEnd::CodeBlock) => {
-                in_code_block = false;
-                // The mermaid placeholder is just text now, handled later.
-                let class = if code_lang.is_empty() {
-                    String::new()
-                } else {
-                    format!(" class=\"language-{}\"", html_attr_escape(&code_lang))
-                };
-                html_output.push_str(&format!(
-                    "<pre><code{class}>{}</code></pre>\n",
-                    html_escape(&code_content)
-                ));
-                code_content.clear();
-                code_lang.clear();
+            Event::Start(Tag::BlockQuote(_)) => {
+                *pos += 1;
+                let mut no_toc = None;
+                let inner = parse_blocks(
+                    events,
+                    pos,
+                    &mut no_toc,
+                    Some(&TagEnd::BlockQuote(None)),
+                );
+                blocks.push(Block::BlockQuote(inner));
             }
 
-            // ── Raw text (may be inside code block) ───────────────────────
-            Event::Text(text) => {
-                if in_code_block {
-                    code_content.push_str(&text);
-                } else if current_heading_level.is_some() {
-                    // collect heading text (also pushed to output via html_output)
-                    current_heading_text.push_str(&text);
-                    html_output.push_str(&html_escape(&text));
+            Event::Start(Tag::List(first_item)) => {
+                let ordered = first_item.is_some();
+                let start = first_item.unwrap_or(1);
+                *pos += 1;
+                let items = parse_list_items(events, pos);
+                blocks.push(Block::List {
+                    ordered,
+                    start,
+                    items,
+                });
+            }
+
+            Event::Start(Tag::Table(_)) => {
+                *pos += 1;
+                let (headers, rows) = parse_table(events, pos);
+                blocks.push(Block::Table { headers, rows });
+            }
+
+            Event::Rule => {
+                blocks.push(Block::Rule);
+                *pos += 1;
+            }
+
+            _ => {
+                *pos += 1;
+            }
+        }
+    }
+
+    blocks
+}
+
+fn parse_list_items(events: &[Event<'_>], pos: &mut usize) -> Vec<ListItem> {
+    let mut items = Vec::new();
+
+    while *pos < events.len() {
+        match &events[*pos] {
+            Event::End(TagEnd::List(_)) => {
+                *pos += 1;
+                break;
+            }
+            Event::Start(Tag::Item) => {
+                *pos += 1;
+                items.push(parse_single_list_item(events, pos));
+            }
+            _ => {
+                *pos += 1;
+            }
+        }
+    }
+
+    items
+}
+
+fn parse_single_list_item(events: &[Event<'_>], pos: &mut usize) -> ListItem {
+    let mut checked = None;
+    let mut content = StyledSpanText::default();
+    let mut children = Vec::new();
+    let mut style_stack: Vec<(usize, SpanKind)> = Vec::new();
+
+    while *pos < events.len() {
+        match &events[*pos] {
+            Event::End(TagEnd::Item) => {
+                *pos += 1;
+                break;
+            }
+            Event::TaskListMarker(is_checked) => {
+                checked = Some(*is_checked);
+                *pos += 1;
+            }
+            Event::Start(Tag::List(first)) => {
+                let ordered = first.is_some();
+                let start = first.unwrap_or(1);
+                *pos += 1;
+                let nested = parse_list_items(events, pos);
+                children.push(Block::List {
+                    ordered,
+                    start,
+                    items: nested,
+                });
+            }
+            Event::Start(Tag::Paragraph) => {
+                *pos += 1;
+                let p = parse_inline(events, pos, &TagEnd::Paragraph);
+                if content.text.is_empty() {
+                    content = p;
                 } else {
-                    html_output.push_str(&text);
+                    children.push(Block::Paragraph(p));
                 }
             }
-
-            // ── Everything else: let pulldown-cmark handle it ──────────────
-            other => {
-                let mut buf = String::new();
-                pulldown_cmark::html::push_html(&mut buf, std::iter::once(other));
-                html_output.push_str(&buf);
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let lang = match kind {
+                    CodeBlockKind::Fenced(l) => l.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                *pos += 1;
+                let mut code = String::new();
+                while *pos < events.len() {
+                    match &events[*pos] {
+                        Event::End(TagEnd::CodeBlock) => {
+                            *pos += 1;
+                            break;
+                        }
+                        Event::Text(t) | Event::Code(t) => {
+                            code.push_str(t);
+                            *pos += 1;
+                        }
+                        _ => {
+                            *pos += 1;
+                        }
+                    }
+                }
+                let is_mermaid = lang.eq_ignore_ascii_case("mermaid");
+                children.push(Block::CodeBlock {
+                    lang,
+                    code: code.trim_end_matches('\n').to_string(),
+                    is_mermaid,
+                });
+            }
+            ev => {
+                consume_inline_event(ev, &mut content, &mut style_stack);
+                *pos += 1;
             }
         }
     }
 
-    // Post-process: replace mermaid placeholders with <div class="mermaid">
-    let html_output = inject_mermaid(html_output, &mermaid_blocks);
-
-    (html_output, word_count)
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn heading_tag(level: HeadingLevel) -> &'static str {
-    match level {
-        HeadingLevel::H1 => "h1",
-        HeadingLevel::H2 => "h2",
-        HeadingLevel::H3 => "h3",
-        HeadingLevel::H4 => "h4",
-        HeadingLevel::H5 => "h5",
-        HeadingLevel::H6 => "h6",
+    close_remaining_spans(&mut content, &mut style_stack);
+    ListItem {
+        checked,
+        content,
+        children,
     }
 }
 
-/// HTML-escape text content (not attribute values).
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
+fn parse_table(
+    events: &[Event<'_>],
+    pos: &mut usize,
+) -> (Vec<StyledSpanText>, Vec<Vec<StyledSpanText>>) {
+    let mut headers = Vec::new();
+    let mut rows = Vec::new();
+    let mut in_head = false;
+    let mut current_row = Vec::new();
+
+    while *pos < events.len() {
+        match &events[*pos] {
+            Event::End(TagEnd::Table) => {
+                *pos += 1;
+                break;
+            }
+            Event::Start(Tag::TableHead) => {
+                in_head = true;
+                current_row.clear();
+                *pos += 1;
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_head = false;
+                headers = std::mem::take(&mut current_row);
+                *pos += 1;
+            }
+            Event::Start(Tag::TableRow) => {
+                current_row.clear();
+                *pos += 1;
+            }
+            Event::End(TagEnd::TableRow) => {
+                let row = std::mem::take(&mut current_row);
+                if in_head {
+                    headers = row;
+                } else {
+                    rows.push(row);
+                }
+                *pos += 1;
+            }
+            Event::Start(Tag::TableCell) => {
+                *pos += 1;
+                let cell = parse_inline(events, pos, &TagEnd::TableCell);
+                current_row.push(cell);
+            }
+            _ => {
+                *pos += 1;
+            }
         }
     }
+
+    (headers, rows)
+}
+
+fn parse_inline(events: &[Event<'_>], pos: &mut usize, end_tag: &TagEnd) -> StyledSpanText {
+    let mut out = StyledSpanText::default();
+    let mut style_stack: Vec<(usize, SpanKind)> = Vec::new();
+
+    while *pos < events.len() {
+        if let Event::End(tag) = &events[*pos] {
+            if std::mem::discriminant(tag) == std::mem::discriminant(end_tag) {
+                *pos += 1;
+                break;
+            }
+        }
+        consume_inline_event(&events[*pos], &mut out, &mut style_stack);
+        *pos += 1;
+    }
+
+    close_remaining_spans(&mut out, &mut style_stack);
     out
 }
 
-/// Escape for use inside HTML attribute values.
-fn html_attr_escape(s: &str) -> String {
-    s.replace('"', "&quot;").replace('\'', "&#39;")
+fn consume_inline_event(
+    event: &Event<'_>,
+    out: &mut StyledSpanText,
+    style_stack: &mut Vec<(usize, SpanKind)>,
+) {
+    match event {
+        Event::Text(t) => out.text.push_str(t),
+        Event::Code(c) => {
+            let start = out.text.len();
+            out.text.push_str(c);
+            let end = out.text.len();
+            if start < end {
+                out.spans.push(InlineSpan {
+                    range: start..end,
+                    kind: SpanKind::Code,
+                });
+            }
+        }
+        Event::SoftBreak => out.text.push(' '),
+        Event::HardBreak => out.text.push('\n'),
+        Event::Start(Tag::Strong) => style_stack.push((out.text.len(), SpanKind::Bold)),
+        Event::End(TagEnd::Strong) => pop_span(out, style_stack, |k| matches!(k, SpanKind::Bold)),
+        Event::Start(Tag::Emphasis) => style_stack.push((out.text.len(), SpanKind::Italic)),
+        Event::End(TagEnd::Emphasis) => {
+            pop_span(out, style_stack, |k| matches!(k, SpanKind::Italic))
+        }
+        Event::Start(Tag::Strikethrough) => {
+            style_stack.push((out.text.len(), SpanKind::Strikethrough))
+        }
+        Event::End(TagEnd::Strikethrough) => {
+            pop_span(out, style_stack, |k| matches!(k, SpanKind::Strikethrough))
+        }
+        Event::Start(Tag::Link { .. }) => style_stack.push((out.text.len(), SpanKind::Link)),
+        Event::End(TagEnd::Link) => pop_span(out, style_stack, |k| matches!(k, SpanKind::Link)),
+        Event::TaskListMarker(checked) => {
+            out.text.push_str(if *checked { "[x] " } else { "[ ] " });
+        }
+        _ => {}
+    }
 }
 
-/// Count words in raw Markdown (ignores code blocks for accuracy).
-fn count_words(input: &str) -> usize {
-    // Simple whitespace split — fast enough, good enough for read-time estimate.
-    input
-        .split_whitespace()
-        .filter(|w| !w.is_empty())
-        .count()
-}
-
-/// Extract ```mermaid…``` fenced blocks from the raw Markdown string.
-/// Replaces them with `<!--MERMAID:N-->` placeholders.
-/// Returns the modified string and the list of mermaid block contents.
-fn extract_mermaid(input: &str) -> (String, Vec<String>) {
-    let mut blocks: Vec<String> = Vec::new();
-    let mut output = String::with_capacity(input.len());
-    let mut remaining = input;
-
-    while let Some(start) = remaining.find("```mermaid") {
-        output.push_str(&remaining[..start]);
-        let after_open = &remaining[start + 10..]; // skip "```mermaid"
-        // Skip optional language tag line
-        let content_start = after_open
-            .find('\n')
-            .map(|i| i + 1)
-            .unwrap_or(after_open.len());
-
-        let content_tail = &after_open[content_start..];
-        if let Some(end) = content_tail.find("```") {
-            let block_content = content_tail[..end].trim().to_string();
-            let idx = blocks.len();
-            blocks.push(block_content);
-            output.push_str(&format!("<!--MERMAID:{idx}-->"));
-            remaining = &content_tail[end + 3..];
-        } else {
-            // Unclosed block — treat as normal text
-            output.push_str(&remaining[start..]);
-            remaining = "";
-            break;
+fn pop_span(
+    out: &mut StyledSpanText,
+    style_stack: &mut Vec<(usize, SpanKind)>,
+    pred: impl Fn(&SpanKind) -> bool,
+) {
+    if let Some(idx) = style_stack.iter().rposition(|(_, k)| pred(k)) {
+        let (start, kind) = style_stack.remove(idx);
+        let end = out.text.len();
+        if start < end {
+            out.spans.push(InlineSpan {
+                range: start..end,
+                kind,
+            });
         }
     }
-    output.push_str(remaining);
-    (output, blocks)
 }
 
-/// Replace `<!--MERMAID:N-->` placeholders (possibly wrapped in `<p>`) with
-/// proper `<div class="mermaid">…</div>` elements.
-fn inject_mermaid(mut html: String, blocks: &[String]) -> String {
-    for (i, block) in blocks.iter().enumerate() {
-        let placeholder = format!("<!--MERMAID:{i}-->");
-        let div = format!("<div class=\"mermaid\">{}</div>", block);
-
-        // pulldown-cmark wraps block-level items in <p>
-        let wrapped = format!("<p>{placeholder}</p>");
-        if html.contains(&wrapped) {
-            html = html.replace(&wrapped, &div);
-        } else {
-            html = html.replace(&placeholder, &div);
+fn close_remaining_spans(out: &mut StyledSpanText, style_stack: &mut Vec<(usize, SpanKind)>) {
+    let end = out.text.len();
+    for (start, kind) in style_stack.drain(..) {
+        if start < end {
+            out.spans.push(InlineSpan {
+                range: start..end,
+                kind,
+            });
         }
     }
-    html
+}
+
+fn heading_level_num(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
 }

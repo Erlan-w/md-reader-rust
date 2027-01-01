@@ -1,6 +1,6 @@
 [package]
 name = "md-reader"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "A fast, native Markdown reader with Mermaid diagram support"
 authors = ["Erlan-w"]
@@ -12,9 +12,8 @@ name = "md-reader"
 path = "src/main.rs"
 
 [dependencies]
-wry = { version = "0.43", features = [] }
-tao = { version = "0.30", features = ["rwh_06"] }
-pulldown-cmark = { version = "0.12", features = ["html"] }
+gpui = "0.2.2"
+pulldown-cmark = "0.12"
 rfd = "0.15"
 dirs = "5"
 
