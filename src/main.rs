@@ -460,7 +460,7 @@ impl MdReaderView {
                 // Full track
                 window.paint_quad(fill(bounds, rgb(BORDER)));
 
-                let max_y = f32::from(scroll_handle.max_offset().y).abs();
+                let max_y = f32::from(scroll_handle.max_offset().height).abs();
                 let offset_y = f32::from(scroll_handle.offset().y).abs();
                 let progress = if max_y > 0.5 {
                     (offset_y / max_y).clamp(0.0, 1.0)
