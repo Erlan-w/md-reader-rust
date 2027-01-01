@@ -2,6 +2,7 @@
 
 mod install;
 mod markdown;
+mod mermaid;
 
 use std::{
     env, fs,
@@ -10,10 +11,10 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, size, AnyElement, App, Application, Bounds, ClickEvent,
-    Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, KeyDownEvent, Render,
-    ScrollHandle, SharedString, StrikethroughStyle, StyledText, TitlebarOptions, UnderlineStyle,
-    Window, WindowBounds, WindowOptions,
+    canvas, div, fill, prelude::*, px, rgb, rgba, size, AnyElement, App, Application, Bounds,
+    ClickEvent, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, KeyDownEvent, Render,
+    ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle, StyledText, TitlebarOptions,
+    UnderlineStyle, Window, WindowBounds, WindowOptions,
 };
 
 use markdown::{Block, Document, ListItem, SpanKind, StyledSpanText};
@@ -271,14 +272,22 @@ impl MdReaderView {
             .child(
                 div()
                     .px(px(20.0))
-                    .pt(px(18.0))
+                    .pt(px(16.0))
                     .pb(px(14.0))
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ACCENT))
-                    .child("MD READER"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(mermaid::app_logo_icon(14.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ACCENT))
+                            .child("MD READER"),
+                    ),
             )
             .child(
                 div()
@@ -365,6 +374,10 @@ impl MdReaderView {
             );
         }
 
+        if !self.sidebar_open || self.fullscreen {
+            bar = bar.child(mermaid::app_logo_icon(14.0));
+        }
+
         bar = bar
             .child(
                 div()
@@ -439,6 +452,34 @@ impl MdReaderView {
 
         bar.into_any_element()
     }
+    fn render_progress_bar(&self) -> AnyElement {
+        let scroll_handle = self.scroll_handle.clone();
+        canvas(
+            |bounds, _window, _cx| bounds,
+            move |bounds, _prepaint, window, _cx| {
+                // Full track
+                window.paint_quad(fill(bounds, rgb(BORDER)));
+
+                let max_y = f32::from(scroll_handle.max_offset().y).abs();
+                let offset_y = f32::from(scroll_handle.offset().y).abs();
+                let progress = if max_y > 0.5 {
+                    (offset_y / max_y).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                if progress > 0.0 {
+                    let fill_w = f32::from(bounds.size.width) * progress;
+                    let fill_bounds = Bounds::new(bounds.origin, size(px(fill_w), bounds.size.height));
+                    window.paint_quad(fill(fill_bounds, rgb(ACCENT)));
+                }
+            },
+        )
+        .h(px(3.0))
+        .flex_shrink_0()
+        .w_full()
+        .into_any_element()
+    }
 }
 
 impl Render for MdReaderView {
@@ -467,6 +508,9 @@ impl Render for MdReaderView {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
+            .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _window, cx| {
+                cx.notify();
+            }))
             .flex()
             .flex_col();
 
@@ -478,7 +522,7 @@ impl Render for MdReaderView {
                 .justify_center()
                 .px(px(28.0))
                 .pt(top_pad)
-                .child(div().w_full().max_w(px(820.0)).child(render_block(block)));
+                .child(div().w_full().max_w(px(820.0)).child(render_block(block, idx)));
             content_scroll = content_scroll.child(wrapper);
         }
 
@@ -516,7 +560,7 @@ impl Render for MdReaderView {
             .flex_col()
             .overflow_hidden()
             .child(self.render_topbar(cx))
-            .child(div().h(px(2.0)).flex_shrink_0().w_full().bg(rgb(BORDER)))
+            .child(self.render_progress_bar())
             .child(content_scroll);
 
         root.child(main_col)
@@ -525,7 +569,7 @@ impl Render for MdReaderView {
 
 // ── Markdown block renderers ──────────────────────────────────────────────────
 
-fn render_block(block: &Block) -> AnyElement {
+fn render_block(block: &Block, block_id: usize) -> AnyElement {
     match block {
         Block::Heading { level, text } => render_heading(*level, text),
         Block::Paragraph(text) => div()
@@ -539,7 +583,13 @@ fn render_block(block: &Block) -> AnyElement {
             lang,
             code,
             is_mermaid,
-        } => render_code_block(lang, code, *is_mermaid),
+        } => {
+            if *is_mermaid {
+                mermaid::render(block_id, code, MONO_FONT)
+            } else {
+                render_code_block(lang, code)
+            }
+        }
         Block::BlockQuote(inner) => {
             let mut quote = div()
                 .my(px(18.0))
@@ -552,8 +602,8 @@ fn render_block(block: &Block) -> AnyElement {
                 .text_color(rgb(TEXT_SECONDARY))
                 .flex()
                 .flex_col();
-            for b in inner {
-                quote = quote.child(render_block(b));
+            for (sub_idx, b) in inner.iter().enumerate() {
+                quote = quote.child(render_block(b, block_id * 1000 + sub_idx + 1));
             }
             quote.into_any_element()
         }
@@ -561,7 +611,7 @@ fn render_block(block: &Block) -> AnyElement {
             ordered,
             start,
             items,
-        } => render_list(*ordered, *start, items),
+        } => render_list(*ordered, *start, items, block_id),
         Block::Table { headers, rows } => render_table(headers, rows),
         Block::Rule => div()
             .my(px(32.0))
@@ -633,24 +683,11 @@ fn render_heading(level: u8, text: &StyledSpanText) -> AnyElement {
     }
 }
 
-fn render_code_block(lang: &str, code: &str, is_mermaid: bool) -> AnyElement {
-    let label = if is_mermaid {
-        "MERMAID DIAGRAM (source)".to_string()
-    } else if lang.is_empty() {
+fn render_code_block(lang: &str, code: &str) -> AnyElement {
+    let label = if lang.is_empty() {
         "CODE".to_string()
     } else {
         lang.to_uppercase()
-    };
-
-    let border_color = if is_mermaid {
-        rgba(0x5eead440)
-    } else {
-        rgb(BORDER)
-    };
-    let header_color = if is_mermaid {
-        rgb(ACCENT)
-    } else {
-        rgb(MUTED)
     };
 
     div()
@@ -659,7 +696,7 @@ fn render_code_block(lang: &str, code: &str, is_mermaid: bool) -> AnyElement {
         .rounded_lg()
         .bg(rgb(CODE_BG))
         .border_1()
-        .border_color(border_color)
+        .border_color(rgb(BORDER))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -673,7 +710,7 @@ fn render_code_block(lang: &str, code: &str, is_mermaid: bool) -> AnyElement {
                 .font_family(MONO_FONT)
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(header_color)
+                .text_color(rgb(MUTED))
                 .child(label),
         )
         .child(
@@ -689,7 +726,7 @@ fn render_code_block(lang: &str, code: &str, is_mermaid: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn render_list(ordered: bool, start: u64, items: &[ListItem]) -> AnyElement {
+fn render_list(ordered: bool, start: u64, items: &[ListItem], block_id: usize) -> AnyElement {
     let mut list = div().mb(px(16.0)).pl(px(8.0)).flex().flex_col().gap(px(6.0));
 
     for (i, item) in items.iter().enumerate() {
@@ -715,8 +752,8 @@ fn render_list(ordered: bool, start: u64, items: &[ListItem]) -> AnyElement {
                     .child(render_styled_text(&item.content)),
             );
         }
-        for child in &item.children {
-            body = body.child(render_block(child));
+        for (c_idx, child) in item.children.iter().enumerate() {
+            body = body.child(render_block(child, block_id * 10000 + i * 100 + c_idx + 1));
         }
 
         list = list.child(
