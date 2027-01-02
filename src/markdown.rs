@@ -1,6 +1,8 @@
 /// markdown.rs — Fast Markdown → AST block parser for native GPUI rendering.
 use std::ops::Range;
+use std::rc::Rc;
 
+use crate::chart::{self, Scene};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Parsed Markdown document ready for native rendering in GPUI.
@@ -8,6 +10,8 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 pub struct Document {
     pub blocks: Vec<Block>,
     pub toc: Vec<TocItem>,
+    /// Diagram yang sudah di-parse dan di-layout sekali saja.
+    pub charts: Vec<Rc<Scene>>,
     pub word_count: usize,
     pub read_time: usize,
 }
@@ -31,6 +35,8 @@ pub enum Block {
         code: String,
         is_mermaid: bool,
     },
+    /// Indeks ke `Document::charts`.
+    Chart(usize),
     BlockQuote(Vec<Block>),
     List {
         ordered: bool,
@@ -94,13 +100,37 @@ pub fn parse(input: &str) -> Document {
     let events: Vec<Event<'_>> = Parser::new_ext(input, options).collect();
     let mut pos = 0;
     let mut toc = Vec::new();
-    let blocks = parse_blocks(&events, &mut pos, &mut Some(&mut toc), None);
+    let mut blocks = parse_blocks(&events, &mut pos, &mut Some(&mut toc), None);
+    let mut charts = Vec::new();
+    build_charts(&mut blocks, &mut charts);
 
     Document {
         blocks,
         toc,
+        charts,
         word_count,
         read_time,
+    }
+}
+
+/// Ganti blok mermaid yang didukung dengan `Block::Chart`.
+fn build_charts(blocks: &mut [Block], charts: &mut Vec<Rc<Scene>>) {
+    for block in blocks {
+        match block {
+            Block::CodeBlock { code, is_mermaid: true, .. } => {
+                if let Some(scene) = chart::build(code) {
+                    charts.push(Rc::new(scene));
+                    *block = Block::Chart(charts.len() - 1);
+                }
+            }
+            Block::BlockQuote(inner) => build_charts(inner, charts),
+            Block::List { items, .. } => {
+                for item in items {
+                    build_charts(&mut item.children, charts);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -474,5 +504,20 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
         HeadingLevel::H4 => 4,
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toc_charts_and_nesting() {
+        let md = "# A\n\n```mermaid\nflowchart LR\n a-->b\n```\n\n- x\n\n  ```mermaid\n  pie\n   \"a\" : 1\n  ```\n\n## B\n\n```mermaid\ngantt\n```\n";
+        let d = parse(md);
+        assert_eq!(d.charts.len(), 2);
+        assert_eq!(d.toc.len(), 2);
+        assert!(matches!(d.blocks[d.toc[1].block_index], Block::Heading { level: 2, .. }));
+        assert!(matches!(d.blocks.last(), Some(Block::CodeBlock { is_mermaid: true, .. })));
     }
 }

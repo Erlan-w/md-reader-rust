@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod chart;
 mod install;
 mod markdown;
 mod mermaid;
@@ -8,16 +9,20 @@ use std::{
     env, fs,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
 };
 
 use gpui::{
-    canvas, div, fill, prelude::*, px, rgb, rgba, size, AnyElement, App, Application, Bounds,
-    ClickEvent, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, KeyDownEvent, Render,
+    canvas, div, fill, list, prelude::*, px, rgb, rgba, size, AnyElement, App, Application, Bounds,
+    ClickEvent, Context, DispatchPhase, Entity, FocusHandle, FontStyle, FontWeight, HighlightStyle,
+    HitboxBehavior, KeyDownEvent, ListAlignment, ListOffset, ListState, Pixels, Point, Render,
     ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle, StyledText, TitlebarOptions,
     UnderlineStyle, Window, WindowBounds, WindowOptions,
 };
 
 use markdown::{Block, Document, ListItem, SpanKind, StyledSpanText};
+use mermaid::{chart_canvas, tool_button, ChartView};
 
 // ── Theme palette (matches original dark theme) ───────────────────────────────
 const BG: u32 = 0x0a0b0f;
@@ -96,26 +101,87 @@ fn main() {
     });
 }
 
-struct MdReaderView {
+const SIDEBAR_W: f32 = 280.0;
+const TOC_ROW_H: f32 = 28.0;
+
+pub struct MdReaderView {
     filename: String,
-    doc: Document,
+    doc: Rc<Document>,
     sidebar_open: bool,
     fullscreen: bool,
-    scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
+    list: ListState,
+    toc_scroll: ScrollHandle,
     active_toc: Option<usize>,
+    /// TOC yang diklik; tetap aktif sampai pengguna menggulir sendiri.
+    pinned_toc: Option<usize>,
+
+    // Animasi. Semua berhenti total saat diam, jadi tidak ada redraw tambahan.
+    last_frame: Option<Instant>,
+    scroll_pending: f32,
+    sidebar_t: f32,
+    intro_t: f32,
+    indicator_y: f32,
+    overlay_t: f32,
+    measured_width: Pixels,
+
+    charts: Vec<ChartView>,
+    overlay: Option<usize>,
+    overlay_open: bool,
+    overlay_view: ChartView,
+    pub drag: Option<(usize, bool, Point<Pixels>)>,
+}
+
+/// Dekati `goal` secara eksponensial; `true` selama belum sampai.
+fn approach(value: &mut f32, goal: f32, k: f32, epsilon: f32) -> bool {
+    if (goal - *value).abs() <= epsilon {
+        *value = goal;
+        false
+    } else {
+        *value += (goal - *value) * k;
+        true
+    }
+}
+
+fn new_list(doc: &Document) -> ListState {
+    // +1 untuk footer. `measure_all` membuat tinggi (dan posisi TOC) akurat.
+    ListState::new(doc.blocks.len() + 1, ListAlignment::Top, px(400.0)).measure_all()
 }
 
 impl MdReaderView {
     fn new(filename: String, doc: Document, cx: &mut Context<Self>) -> Self {
+        let list = new_list(&doc);
+        let charts = vec![ChartView::default(); doc.charts.len()];
         Self {
             filename,
-            doc,
+            list,
+            charts,
+            doc: Rc::new(doc),
             sidebar_open: true,
             fullscreen: false,
-            scroll_handle: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            toc_scroll: ScrollHandle::new(),
             active_toc: None,
+            pinned_toc: None,
+            last_frame: None,
+            scroll_pending: 0.0,
+            sidebar_t: 1.0,
+            intro_t: 0.0,
+            indicator_y: 0.0,
+            overlay_t: 0.0,
+            measured_width: px(0.0),
+            overlay: None,
+            overlay_open: false,
+            overlay_view: ChartView::default(),
+            drag: None,
+        }
+    }
+
+    pub fn chart_view(&mut self, ix: usize, overlay: bool) -> &mut ChartView {
+        if overlay {
+            &mut self.overlay_view
+        } else {
+            &mut self.charts[ix]
         }
     }
 
@@ -124,33 +190,132 @@ impl MdReaderView {
         cx.notify();
     }
 
-    fn toggle_fullscreen(&mut self, cx: &mut Context<Self>) {
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fullscreen = !self.fullscreen;
+        window.toggle_fullscreen();
         cx.notify();
+    }
+
+    fn open_overlay(&mut self, ix: usize) {
+        self.overlay = Some(ix);
+        self.overlay_open = true;
+        self.overlay_view = ChartView::default();
     }
 
     fn open_another_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = open_file_dialog() {
-            match load_document(&path) {
+        // Dialog asinkron: tidak memblokir event loop GPUI.
+        let dialog = rfd::AsyncFileDialog::new()
+            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("All files", &["*"])
+            .set_title("Open Markdown File")
+            .pick_file();
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(file) = dialog.await else { return };
+            let path = file.path().to_path_buf();
+            let _ = this.update_in(cx, |this, window, cx| match load_document(&path) {
                 Ok((filename, doc)) => {
                     window.set_window_title(&format!("MD Reader — {filename}"));
-                    self.filename = filename;
-                    self.doc = doc;
-                    self.active_toc = None;
-                    self.scroll_handle = ScrollHandle::new();
+                    this.list = new_list(&doc);
+                    this.charts = vec![ChartView::default(); doc.charts.len()];
+                    this.doc = Rc::new(doc);
+                    this.filename = filename;
+                    this.toc_scroll = ScrollHandle::new();
+                    this.active_toc = None;
+                    this.pinned_toc = None;
+                    this.scroll_pending = 0.0;
+                    this.intro_t = 0.0;
+                    this.indicator_y = 0.0;
+                    this.measured_width = px(0.0);
+                    this.overlay = None;
+                    this.overlay_open = false;
+                    this.drag = None;
                     cx.notify();
                 }
-                Err(e) => {
-                    log_error(&format!("Failed to open {}: {e}", path.display()));
-                }
-            }
+                Err(e) => log_error(&format!("Failed to open {}: {e}", path.display())),
+            });
+        })
+        .detach();
+    }
+
+    fn scroll_position(&self) -> (f32, f32) {
+        (
+            -f32::from(self.list.scroll_px_offset_for_scrollbar().y),
+            f32::from(self.list.max_offset_for_scrollbar().height),
+        )
+    }
+
+    /// Antrikan gulir halus sejauh `distance` px (positif = ke bawah).
+    fn smooth_scroll(&mut self, distance: f32, cx: &mut Context<Self>) {
+        let (position, max) = self.scroll_position();
+        // Arah berbalik: buang sisa gerak lama agar responsif.
+        if distance * self.scroll_pending < 0.0 {
+            self.scroll_pending = 0.0;
         }
+        self.scroll_pending = (self.scroll_pending + distance).clamp(-position, (max - position).max(0.0));
+        self.pinned_toc = None;
+        cx.notify();
     }
 
     fn jump_to_toc(&mut self, toc_idx: usize, block_index: usize, cx: &mut Context<Self>) {
-        self.active_toc = Some(toc_idx);
-        self.scroll_handle.scroll_to_top_of_item(block_index);
+        // Hitung posisi piksel target, kembalikan, lalu animasikan ke sana.
+        let current = self.list.logical_scroll_top();
+        let (position, max) = self.scroll_position();
+        self.list.scroll_to(ListOffset { item_ix: block_index, offset_in_item: px(0.0) });
+        let (target, _) = self.scroll_position();
+        self.list.scroll_to(current);
+        self.scroll_pending = target.min(max) - position;
+        self.pinned_toc = Some(toc_idx);
         cx.notify();
+    }
+
+    /// Majukan semua animasi satu frame; `true` jika masih ada yang bergerak.
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32().min(1.0 / 20.0));
+        let k = |speed: f32| 1.0 - (-speed * dt).exp();
+
+        let mut active = false;
+        if self.scroll_pending != 0.0 {
+            let mut step = self.scroll_pending * k(16.0);
+            if (self.scroll_pending - step).abs() < 1.0 {
+                step = self.scroll_pending;
+            }
+            self.list.scroll_by(px(step));
+            self.scroll_pending -= step;
+            active |= self.scroll_pending != 0.0;
+        }
+        let sidebar_goal = if self.sidebar_open && !self.fullscreen { 1.0 } else { 0.0 };
+        active |= approach(&mut self.sidebar_t, sidebar_goal, k(16.0), 0.004);
+        active |= approach(&mut self.intro_t, 1.0, k(10.0), 0.005);
+        let overlay_goal = if self.overlay_open { 1.0 } else { 0.0 };
+        active |= approach(&mut self.overlay_t, overlay_goal, k(18.0), 0.01);
+        if !self.overlay_open && self.overlay_t == 0.0 {
+            self.overlay = None;
+        }
+        for view in &mut self.charts {
+            active |= view.step(k(18.0));
+        }
+        active |= self.overlay_view.step(k(18.0));
+
+        // Bagian aktif di TOC mengikuti posisi baca.
+        let top = self.list.logical_scroll_top().item_ix;
+        let current = self
+            .pinned_toc
+            .or_else(|| self.doc.toc.iter().rposition(|t| t.block_index <= top));
+        if current != self.active_toc {
+            self.active_toc = current;
+            if let Some(i) = current {
+                self.toc_scroll.scroll_to_item(i + 1);
+            }
+        }
+        if let Some(i) = self.active_toc {
+            active |= approach(&mut self.indicator_y, i as f32 * TOC_ROW_H, k(18.0), 0.5);
+        }
+
+        self.last_frame = active.then_some(now);
+        active
     }
 
     fn handle_key_down(
@@ -170,15 +335,29 @@ impl MdReaderView {
             return;
         }
 
+        if self.overlay_open {
+            match key {
+                "escape" => self.overlay_open = false,
+                "+" | "=" => self.overlay_view.zoom_by(1.25, (0.0, 0.0)),
+                "-" => self.overlay_view.zoom_by(0.8, (0.0, 0.0)),
+                "0" => self.overlay_view.reset(),
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
+
+        let page = f32::from(self.list.viewport_bounds().size.height) * 0.9;
         match key {
             "[" => self.toggle_sidebar(cx),
-            "f" => self.toggle_fullscreen(cx),
-            "escape" => {
-                if self.fullscreen {
-                    self.fullscreen = false;
-                    cx.notify();
-                }
-            }
+            "f" => self.toggle_fullscreen(window, cx),
+            "escape" if self.fullscreen => self.toggle_fullscreen(window, cx),
+            "down" => self.smooth_scroll(60.0, cx),
+            "up" => self.smooth_scroll(-60.0, cx),
+            "pagedown" | "space" => self.smooth_scroll(page, cx),
+            "pageup" => self.smooth_scroll(-page, cx),
+            "home" => self.smooth_scroll(-self.scroll_position().0, cx),
+            "end" => self.smooth_scroll(f32::MAX, cx),
             _ => {}
         }
     }
@@ -187,8 +366,22 @@ impl MdReaderView {
         let mut toc_container = div()
             .id("toc-scroll")
             .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .py_1();
+            .track_scroll(&self.toc_scroll)
+            .flex()
+            .flex_col()
+            .relative();
+        // Sorotan yang meluncur ke bagian aktif.
+        let mut indicator = div().absolute().left_0().w_full().h(px(TOC_ROW_H));
+        if self.active_toc.is_some() {
+            indicator = indicator
+                .top(px(self.indicator_y))
+                .bg(rgba(ACCENT_GLOW))
+                .border_l_2()
+                .border_color(rgb(ACCENT));
+        }
+        toc_container = toc_container.child(indicator);
 
         for (toc_idx, item) in self.doc.toc.iter().enumerate() {
             let block_index = item.block_index;
@@ -215,20 +408,11 @@ impl MdReaderView {
             let mut row = div()
                 .id(("toc-item", toc_idx))
                 .w_full()
-                .py(px(5.0))
+                .h(px(TOC_ROW_H))
+                .flex_shrink_0()
+                .line_height(px(TOC_ROW_H))
                 .pr(px(16.0))
                 .pl(indent)
-                .border_l_2()
-                .border_color(if is_active {
-                    rgb(ACCENT)
-                } else {
-                    rgba(0x00000000)
-                })
-                .bg(if is_active {
-                    rgba(ACCENT_GLOW)
-                } else {
-                    rgba(0x00000000)
-                })
                 .text_color(text_color)
                 .text_size(text_size)
                 .overflow_hidden()
@@ -259,9 +443,12 @@ impl MdReaderView {
             );
         }
 
-        div()
-            .w(px(280.0))
-            .flex_shrink_0()
+        let panel = div()
+            .absolute()
+            .top_0()
+            // Saat animasi panel meluncur keluar ke kiri.
+            .left(px(-SIDEBAR_W * (1.0 - self.sidebar_t)))
+            .w(px(SIDEBAR_W))
             .h_full()
             .bg(rgb(SURFACE))
             .border_r_1()
@@ -334,7 +521,15 @@ impl MdReaderView {
                     .text_size(px(10.0))
                     .text_color(rgb(MUTED))
                     .child(format!("v{} · GPUI", env!("CARGO_PKG_VERSION"))),
-            )
+            );
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .h_full()
+            .w(px(SIDEBAR_W * self.sidebar_t))
+            .overflow_hidden()
+            .child(panel)
             .into_any_element()
     }
 
@@ -444,8 +639,8 @@ impl MdReaderView {
                             .border_color(rgb(MUTED))
                             .bg(rgb(SURFACE2))
                     })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.toggle_fullscreen(cx);
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_fullscreen(window, cx);
                     }))
                     .child(if self.fullscreen { "Exit" } else { "Full" }),
             );
@@ -453,25 +648,23 @@ impl MdReaderView {
         bar.into_any_element()
     }
     fn render_progress_bar(&self) -> AnyElement {
-        let scroll_handle = self.scroll_handle.clone();
+        let list = self.list.clone();
+        let measured = self.measured_width;
         canvas(
             |bounds, _window, _cx| bounds,
             move |bounds, _prepaint, window, _cx| {
-                // Full track
                 window.paint_quad(fill(bounds, rgb(BORDER)));
-
-                let max_y = f32::from(scroll_handle.max_offset().height).abs();
-                let offset_y = f32::from(scroll_handle.offset().y).abs();
-                let progress = if max_y > 0.5 {
-                    (offset_y / max_y).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-
-                if progress > 0.0 {
-                    let fill_w = f32::from(bounds.size.width) * progress;
-                    let fill_bounds = Bounds::new(bounds.origin, size(px(fill_w), bounds.size.height));
-                    window.paint_quad(fill(fill_bounds, rgb(ACCENT)));
+                let max = f32::from(list.max_offset_for_scrollbar().height);
+                let pos = -f32::from(list.scroll_px_offset_for_scrollbar().y);
+                if max > 0.5 && pos > 0.0 {
+                    let w = f32::from(bounds.size.width) * (pos / max).min(1.0);
+                    let bar = Bounds::new(bounds.origin, size(px(w), bounds.size.height));
+                    window.paint_quad(fill(bar, rgb(ACCENT)));
+                }
+                // Lebar baru (frame pertama / resize): satu frame lagi untuk ukur ulang.
+                let width = list.viewport_bounds().size.width;
+                if width != measured {
+                    window.request_animation_frame();
                 }
             },
         )
@@ -480,65 +673,17 @@ impl MdReaderView {
         .w_full()
         .into_any_element()
     }
-}
 
-impl Render for MdReaderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = div()
-            .id("md-reader-root")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .size_full()
-            .flex()
-            .flex_row()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .overflow_hidden();
-
-        if self.sidebar_open && !self.fullscreen {
-            root = root.child(self.render_sidebar(cx));
-        }
-
-        // Scrollable content area — each block is a direct child so
-        // `ScrollHandle::scroll_to_top_of_item(block_index)` maps 1:1 to TOC entries.
-        let mut content_scroll = div()
-            .id("content-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _window, cx| {
-                cx.notify();
-            }))
-            .flex()
-            .flex_col();
-
-        for (idx, block) in self.doc.blocks.iter().enumerate() {
-            let top_pad = if idx == 0 { px(44.0) } else { px(0.0) };
-            let wrapper = div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .px(px(28.0))
-                .pt(top_pad)
-                .child(div().w_full().max_w(px(820.0)).child(render_block(block, idx)));
-            content_scroll = content_scroll.child(wrapper);
-        }
-
-        // Document footer
-        content_scroll = content_scroll.child(
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .px(px(28.0))
+    fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let column = |child: AnyElement| div().w_full().max_w(px(820.0)).flex().flex_col().child(child);
+        let wrapper = div().w_full().flex().justify_center().px(px(28.0));
+        let doc = self.doc.clone();
+        let Some(block) = doc.blocks.get(ix) else {
+            return wrapper
                 .pt(px(40.0))
                 .pb(px(64.0))
-                .child(
+                .child(column(
                     div()
-                        .w_full()
-                        .max_w(px(820.0))
                         .pt(px(20.0))
                         .border_t_1()
                         .border_color(rgb(BORDER))
@@ -548,9 +693,134 @@ impl Render for MdReaderView {
                         .text_size(px(11.0))
                         .text_color(rgb(MUTED))
                         .child(self.filename.clone())
-                        .child(format!("{} words", self.doc.word_count)),
-                ),
-        );
+                        .child(format!("{} words", doc.word_count))
+                        .into_any_element(),
+                ))
+                .into_any_element();
+        };
+        let ctx = BlockCtx { view: cx.entity(), doc: &doc, charts: &self.charts, width: self.measured_width };
+        wrapper
+            .pt(px(if ix == 0 { 44.0 } else { 0.0 }))
+            .child(column(render_block(block, &ctx)))
+            .into_any_element()
+    }
+
+    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ix = self.overlay?;
+        let scene = self.doc.charts.get(ix)?.clone();
+        let view = cx.entity();
+        let inset = px(24.0 + (1.0 - self.overlay_t) * 40.0);
+        let bar = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(13.0))
+            .child(div().flex_1().text_color(rgb(MUTED)).child(format!("{} · scroll = zoom, seret = geser, Esc = tutup", scene.kind)))
+            .child(tool_button(("o-out", ix), "−", |this, _| this.overlay_view.zoom_by(0.8, (0.0, 0.0)), view.clone()))
+            .child(format!("{:.0}%", self.overlay_view.zoom * 100.0))
+            .child(tool_button(("o-in", ix), "+", |this, _| this.overlay_view.zoom_by(1.25, (0.0, 0.0)), view.clone()))
+            .child(tool_button(("o-reset", ix), "Reset", |this, _| this.overlay_view.reset(), view.clone()))
+            .child(tool_button(("o-close", ix), "Tutup", |this, _| this.overlay_open = false, view.clone()));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x000000c0))
+                .opacity(self.overlay_t)
+                .child(
+                    div()
+                        .absolute()
+                        .top(inset)
+                        .bottom(inset)
+                        .left(inset)
+                        .right(inset)
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .overflow_hidden()
+                        .child(bar)
+                        .child(div().flex_1().min_h_0().cursor_pointer().child(chart_canvas(
+                            view,
+                            ix,
+                            scene,
+                            self.overlay_view,
+                            true,
+                        ))),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for MdReaderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Lebar konten berubah: ukur ulang semua tinggi, setelah animasi panel selesai.
+        let width = self.list.viewport_bounds().size.width;
+        let sidebar_still = self.sidebar_t == 0.0 || self.sidebar_t == 1.0;
+        let goal_reached = (self.sidebar_t == 1.0) == (self.sidebar_open && !self.fullscreen);
+        if width != self.measured_width && sidebar_still && goal_reached {
+            let top = self.list.logical_scroll_top();
+            self.list.reset(self.doc.blocks.len() + 1);
+            self.list.scroll_to(top);
+            self.measured_width = width;
+        }
+        if self.tick() {
+            window.request_animation_frame();
+        }
+
+        let mut root = div()
+            .id("md-reader-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .overflow_hidden();
+
+        if self.sidebar_t > 0.0 {
+            root = root.child(self.render_sidebar(cx));
+        }
+
+        let view = cx.entity();
+        let items = view.clone();
+        let content = list(self.list.clone(), move |ix, _window, cx| {
+            items.update(cx, |this, cx| this.render_item(ix, cx))
+        })
+        .size_full();
+
+        // Dipasang setelah list, sehingga diagram (Ctrl+scroll) ditangani lebih dulu,
+        // lalu roda mouse diubah menjadi gulir halus sebelum list memprosesnya.
+        let wheel = canvas(
+            |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_bounds, hitbox, window, _cx| {
+                window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                        return;
+                    }
+                    if !(e.modifiers.control || e.modifiers.platform) {
+                        let dy = f32::from(e.delta.pixel_delta(px(22.0)).y);
+                        view.update(cx, |this, cx| this.smooth_scroll(-dy, cx));
+                    }
+                    cx.stop_propagation();
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
 
         let main_col = div()
             .flex_1()
@@ -561,15 +831,32 @@ impl Render for MdReaderView {
             .overflow_hidden()
             .child(self.render_topbar(cx))
             .child(self.render_progress_bar())
-            .child(content_scroll);
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .top(px((1.0 - self.intro_t) * 16.0))
+                    .opacity(self.intro_t)
+                    .child(content)
+                    .child(wheel),
+            );
 
-        root.child(main_col)
+        root.child(main_col).children(self.render_overlay(cx))
     }
 }
 
 // ── Markdown block renderers ──────────────────────────────────────────────────
 
-fn render_block(block: &Block, block_id: usize) -> AnyElement {
+struct BlockCtx<'a> {
+    view: Entity<MdReaderView>,
+    doc: &'a Document,
+    charts: &'a [ChartView],
+    width: Pixels,
+}
+
+fn render_block(block: &Block, ctx: &BlockCtx) -> AnyElement {
     match block {
         Block::Heading { level, text } => render_heading(*level, text),
         Block::Paragraph(text) => div()
@@ -579,17 +866,8 @@ fn render_block(block: &Block, block_id: usize) -> AnyElement {
             .text_color(rgb(TEXT))
             .child(render_styled_text(text))
             .into_any_element(),
-        Block::CodeBlock {
-            lang,
-            code,
-            is_mermaid,
-        } => {
-            if *is_mermaid {
-                mermaid::render(block_id, code, MONO_FONT)
-            } else {
-                render_code_block(lang, code)
-            }
-        }
+        Block::CodeBlock { lang, code, .. } => render_code_block(lang, code),
+        Block::Chart(ix) => render_chart(*ix, ctx),
         Block::BlockQuote(inner) => {
             let mut quote = div()
                 .my(px(18.0))
@@ -602,16 +880,12 @@ fn render_block(block: &Block, block_id: usize) -> AnyElement {
                 .text_color(rgb(TEXT_SECONDARY))
                 .flex()
                 .flex_col();
-            for (sub_idx, b) in inner.iter().enumerate() {
-                quote = quote.child(render_block(b, block_id * 1000 + sub_idx + 1));
+            for b in inner {
+                quote = quote.child(render_block(b, ctx));
             }
             quote.into_any_element()
         }
-        Block::List {
-            ordered,
-            start,
-            items,
-        } => render_list(*ordered, *start, items, block_id),
+        Block::List { ordered, start, items } => render_list(*ordered, *start, items, ctx),
         Block::Table { headers, rows } => render_table(headers, rows),
         Block::Rule => div()
             .my(px(32.0))
@@ -620,6 +894,53 @@ fn render_block(block: &Block, block_id: usize) -> AnyElement {
             .bg(rgb(BORDER))
             .into_any_element(),
     }
+}
+
+fn render_chart(ix: usize, ctx: &BlockCtx) -> AnyElement {
+    let scene = ctx.doc.charts[ix].clone();
+    let state = ctx.charts[ix];
+    let column = (f32::from(ctx.width) - 56.0).clamp(200.0, 820.0);
+    let column = if ctx.width == px(0.0) { 820.0 } else { column };
+    let height = (scene.h * (column / scene.w).min(1.0)).clamp(140.0, 560.0);
+    let view = ctx.view.clone();
+
+    div()
+        .my(px(18.0))
+        .w_full()
+        .rounded_lg()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgba(0x5eead440))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(16.0))
+                .py(px(5.0))
+                .bg(rgb(CODE_BG))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .font_family(MONO_FONT)
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED))
+                .child(div().flex_1().child(format!("MERMAID · {} · Ctrl+scroll = zoom", scene.kind)))
+                .child(tool_button(("c-out", ix), "−", move |this, _| this.charts[ix].zoom_by(0.8, (0.0, 0.0)), view.clone()))
+                .child(format!("{:.0}%", state.zoom * 100.0))
+                .child(tool_button(("c-in", ix), "+", move |this, _| this.charts[ix].zoom_by(1.25, (0.0, 0.0)), view.clone()))
+                .child(tool_button(("c-reset", ix), "Reset", move |this, _| this.charts[ix].reset(), view.clone()))
+                .child(tool_button(("c-full", ix), "Perbesar", move |this, _| this.open_overlay(ix), view.clone())),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(height))
+                .child(chart_canvas(view, ix, scene, state, false)),
+        )
+        .into_any_element()
 }
 
 fn render_heading(level: u8, text: &StyledSpanText) -> AnyElement {
@@ -726,7 +1047,7 @@ fn render_code_block(lang: &str, code: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn render_list(ordered: bool, start: u64, items: &[ListItem], block_id: usize) -> AnyElement {
+fn render_list(ordered: bool, start: u64, items: &[ListItem], ctx: &BlockCtx) -> AnyElement {
     let mut list = div().mb(px(16.0)).pl(px(8.0)).flex().flex_col().gap(px(6.0));
 
     for (i, item) in items.iter().enumerate() {
@@ -752,8 +1073,8 @@ fn render_list(ordered: bool, start: u64, items: &[ListItem], block_id: usize) -
                     .child(render_styled_text(&item.content)),
             );
         }
-        for (c_idx, child) in item.children.iter().enumerate() {
-            body = body.child(render_block(child, block_id * 10000 + i * 100 + c_idx + 1));
+        for child in &item.children {
+            body = body.child(render_block(child, ctx));
         }
 
         list = list.child(
@@ -846,66 +1167,32 @@ fn render_table(headers: &[StyledSpanText], rows: &[Vec<StyledSpanText>]) -> Any
     table.into_any_element()
 }
 
-/// Convert `StyledSpanText` into a GPUI `StyledText`, safely sorting and
-/// clamping span ranges so nested inline formatting renders cleanly.
+/// Ubah `StyledSpanText` menjadi `StyledText`. Rentang dipotong di setiap batas
+/// span sehingga gaya bertumpuk digabung dan hasilnya tidak pernah overlap.
 fn render_styled_text(input: &StyledSpanText) -> StyledText {
-    let text_len = input.text.len();
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = input
-        .spans
-        .iter()
-        .filter_map(|span| {
-            let start = span.range.start.min(text_len);
-            let end = span.range.end.min(text_len);
-            if start >= end || !input.text.is_char_boundary(start) || !input.text.is_char_boundary(end)
-            {
-                return None;
-            }
-            Some((start..end, style_for_span(&span.kind)))
+    let text = SharedString::from(input.text.clone());
+    if input.spans.is_empty() {
+        return StyledText::new(text);
+    }
+    let mut cuts: Vec<usize> = input.spans.iter().flat_map(|s| [s.range.start, s.range.end]).collect();
+    cuts.retain(|&i| input.text.is_char_boundary(i));
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = cuts
+        .windows(2)
+        .filter_map(|w| {
+            input
+                .spans
+                .iter()
+                .filter(|s| s.range.start <= w[0] && s.range.end >= w[1])
+                .map(|s| style_for_span(&s.kind))
+                .reduce(|a, b| a.highlight(b))
+                .map(|style| (w[0]..w[1], style))
         })
         .collect();
 
-    highlights.sort_by_key(|(range, _)| (range.start, range.end));
-
-    // Flatten overlapping spans so GPUI always receives non-overlapping sorted ranges.
-    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(highlights.len());
-    for (range, style) in highlights {
-        if let Some((prev_range, prev_style)) = merged.last_mut() {
-            if range.start < prev_range.end {
-                let prev_end = prev_range.end;
-                let overlap_start = range.start;
-                let overlap_end = prev_end.min(range.end);
-
-                if overlap_start == prev_range.start {
-                    let combined = prev_style.highlight(style);
-                    if prev_end <= range.end {
-                        prev_range.end = overlap_end;
-                        *prev_style = combined;
-                        if overlap_end < range.end {
-                            merged.push((overlap_end..range.end, style));
-                        }
-                    } else {
-                        let tail_style = *prev_style;
-                        prev_range.end = overlap_end;
-                        *prev_style = combined;
-                        merged.push((overlap_end..prev_end, tail_style));
-                    }
-                } else {
-                    let tail_style = *prev_style;
-                    prev_range.end = overlap_start;
-                    merged.push((overlap_start..overlap_end, tail_style.highlight(style)));
-                    if overlap_end < prev_end {
-                        merged.push((overlap_end..prev_end, tail_style));
-                    } else if overlap_end < range.end {
-                        merged.push((overlap_end..range.end, style));
-                    }
-                }
-                continue;
-            }
-        }
-        merged.push((range, style));
-    }
-
-    StyledText::new(SharedString::from(input.text.clone())).with_highlights(merged)
+    StyledText::new(text).with_highlights(highlights)
 }
 
 fn style_for_span(kind: &SpanKind) -> HighlightStyle {

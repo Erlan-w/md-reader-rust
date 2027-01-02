@@ -29,7 +29,6 @@ pub fn install() {
     }
 
     // 3. Copy offline assets
-    copy_mermaid(exe_dir, &install_dir);
     copy_icon(exe_dir, &install_dir);
 
     // 4. Platform-specific registration
@@ -74,26 +73,6 @@ fn install_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MDReader")
-}
-
-fn copy_mermaid(exe_dir: &Path, install_dir: &Path) {
-    let candidates = [
-        // Standard: exe_dir/dist/mermaid.min.js
-        exe_dir.join("dist").join("mermaid.min.js"),
-        // Development: target/{debug,release}/ → ../../src/dist/
-        exe_dir.join("../../src/dist").join("mermaid.min.js"),
-    ];
-
-    let dest_dir = install_dir.join("dist");
-    let _ = fs::create_dir_all(&dest_dir);
-
-    for src in &candidates {
-        if src.exists() {
-            if fs::copy(src, dest_dir.join("mermaid.min.js")).is_ok() {
-                return;
-            }
-        }
-    }
 }
 
 fn copy_icon(exe_dir: &Path, install_dir: &Path) {

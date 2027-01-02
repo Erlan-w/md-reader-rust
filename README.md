@@ -1,19 +1,17 @@
 # MD Reader
 
-A fast, native Markdown reader with **Mermaid.js** diagram support, built in Rust using [`wry`](https://github.com/tauri-apps/wry) + [`tao`](https://github.com/tauri-apps/tao) (the same WebView stack powering Tauri).
+A fast, native Markdown reader with **natively rendered Mermaid charts**, built in Rust with [`GPUI`](https://crates.io/crates/gpui) 0.2. No WebView, no JavaScript.
 
 ## Features
 
-- ⚡ **Near-instant startup** — Rust binary + pulldown-cmark
-- 🔒 **Low memory** — ~15–28 MB RSS
-- 📊 **Mermaid diagrams** — click to zoom, scroll-to-zoom, drag to pan
-- 🌙 **Dark theme** — teal/amber palette, sidebar TOC, scroll progress bar
-- 🖨️ **Print support** — clean print CSS
-- ⌨️ **Keyboard shortcuts** — `[` sidebar, `f` fullscreen, `Esc` close
-- 🖥️ **Cross-platform** — Windows (WebView2), Linux (WebKit2GTK), macOS (WKWebView)
-- 📂 **File dialog** — opens if no CLI argument given
-- 🔌 **Install/uninstall** — register file associations, Start Menu shortcut, Windows Control Panel uninstall entry
-- 🏷️ **Version badge** — release version shown in sidebar footer
+- 🦀 **Native GPU rendering** — no browser engine or `mermaid.min.js`
+- ⚡ **Virtualized document** — only visible blocks are rebuilt each frame
+- 📊 **Native charts** — flowchart, state, sequence, pie, XY (bar/line)
+- 🔍 **Chart zoom & pan** — buttons, `Ctrl`+scroll, drag, full-window viewer
+- ✨ **Animations** — smooth scroll and TOC jumps, sliding sidebar and TOC highlight, fade-in on open, zoom transitions
+- 🌙 **Dark theme** — sidebar TOC that follows your reading position, scroll progress bar
+- 📂 **Open dialog** — `Ctrl/Cmd+O`
+- 🔌 **Install/uninstall** — file associations and shortcuts
 
 ## Prerequisites
 
@@ -21,7 +19,7 @@ A fast, native Markdown reader with **Mermaid.js** diagram support, built in Rus
 
 **Linux:**
 ```bash
-sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config libssl-dev
+sudo apt install pkg-config libssl-dev libgtk-3-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libvulkan-dev
 ```
 
 **macOS:** Xcode Command Line Tools.
@@ -36,21 +34,19 @@ cargo build --release
 
 Binary: `target/release/md-reader` (or `md-reader.exe` on Windows).
 
-### Source assets
-
-Place these files in `src/` before building:
+### Source layout
 
 ```
 src/
-├── dist/
-│   └── mermaid.min.js   ← Mermaid v11 offline copy
-├── icon/
-│   └── favicon.ico      ← App icon (Windows)
-├── main.rs
-├── markdown.rs
-├── install.rs
-└── template.rs
+├── icon/favicon.ico   ← App icon (Windows)
+├── main.rs            # Window, layout, animation, block renderers
+├── markdown.rs        # Markdown → block tree
+├── chart.rs           # Mermaid parser + layout (no GPUI, unit-tested)
+├── mermaid.rs         # Chart painting, zoom and pan
+└── install.rs         # Install/uninstall
 ```
+
+Run tests with `cargo test`.
 
 ## Usage
 
@@ -68,17 +64,17 @@ md-reader install
 md-reader uninstall
 ```
 
-## Offline Mermaid
+## Supported Mermaid syntax
 
-The app searches for `dist/mermaid.min.js` in this order:
+| Type | Supported |
+|------|-----------|
+| `flowchart` / `graph` | TD, TB, BT, LR, RL; common node shapes; solid, dotted and thick links; link labels; cycles |
+| `stateDiagram(-v2)` | transitions, labels, `[*]`, state aliases, `direction` |
+| `sequenceDiagram` | participants/actors, messages, self-calls, notes |
+| `pie` | title, values, percentages |
+| `xychart-beta` | title, categories, y range, multiple `bar` and `line` series |
 
-1. Next to the binary
-2. `../../src/dist/` relative to binary (development)
-3. Next to the `.md` file
-4. User data dir (`%LOCALAPPDATA%\MDReader\dist\`)
-5. CDN fallback (defensive)
-
-After `md-reader install`, Mermaid is copied into the install directory automatically.
+Not supported: `subgraph` grouping (nodes are shown flat), `A & B` links, `style`/`classDef`, and `loop`/`alt` frames (their messages are still shown). Other diagram types (gantt, class, ER, etc.) are shown as source code.
 
 ## Install details
 
@@ -88,7 +84,7 @@ After `md-reader install`, Mermaid is copied into the install directory automati
 - Registers `.md` / `.markdown` file associations (HKCU)
 - Adds Control Panel uninstall entry (HKCU\...\Uninstall\MDReader)
 - Creates Start Menu shortcut
-- Embeds `favicon.ico` into `.exe` via `build.rs` + `app.rc`
+- Embeds `src/icon/favicon.ico` into `.exe` via `build.rs` + `app.rc`
 
 ### Linux
 
@@ -101,15 +97,19 @@ After `md-reader install`, Mermaid is copied into the install directory automati
 - Creates `~/Applications/MD Reader.app` bundle with `Info.plist`
 - Registers for `net.daringfireball.markdown` via LaunchServices
 
-## Keyboard Shortcuts
+## Controls
 
-| Key | Action |
+| Input | Action |
 |-----|--------|
 | `[` | Toggle sidebar |
 | `f` | Toggle fullscreen |
-| `Esc` | Close zoom / sidebar / fullscreen |
-| Scroll (on diagram) | Zoom in/out |
-| Click+drag (on zoom) | Pan diagram |
+| `Ctrl/Cmd+O` | Open file |
+| `↑` `↓` `PgUp` `PgDn` `Space` `Home` `End` | Smooth scroll |
+| `Ctrl`+scroll on a chart | Zoom chart |
+| Drag on a chart | Pan |
+| **Perbesar** button | Full-window chart viewer |
+| Scroll / `+` `-` `0` in viewer | Zoom in / out / reset |
+| `Esc` | Close viewer, then exit fullscreen |
 
 ## CI/CD
 
@@ -123,8 +123,8 @@ GitHub Actions automatically:
 To release:
 
 ```bash
-git tag v0.0.63
-git push origin v0.0.63
+git tag v0.0.64
+git push origin v0.0.64
 ```
 
 Artifacts:
@@ -132,36 +132,13 @@ Artifacts:
 - `md-reader-linux-x86_64.tar.gz`
 - `md-reader-macos-universal.tar.gz`
 
-## Architecture
+## Performance notes
 
-```
-md-reader/
-├── src/
-│   ├── main.rs        # Entry point: window, subcommands, event loop, cache
-│   ├── markdown.rs    # Markdown→HTML (pulldown-cmark, Mermaid extraction)
-│   ├── install.rs     # Install/uninstall logic (Windows, Linux, macOS)
-│   ├── template.rs    # HTML/CSS/JS page template
-│   ├── dist/
-│   │   └── mermaid.min.js
-│   └── icon/
-│       └── favicon.ico
-├── build.rs           # Icon embedding (Windows-only)
-├── app.rc             # Resource script for favicon.ico
-├── .github/
-│   └── workflows/
-│       ├── ci.yml
-│       └── release.yml
-└── Cargo.toml
-```
-
-## Performance
-
-| Metric | Value |
-|--------|-------|
-| Cold startup | ~0.15–0.35 s |
-| Memory (idle) | ~15–28 MB |
-| Binary size (stripped) | ~8–14 MB |
-| Markdown parse (1 MB file) | ~4 ms |
+- Charts are parsed and laid out once per file; each is painted on a single canvas.
+- Animation frames are requested only while something is moving.
+- On Windows, GPUI 0.2.2 runs its own VSync thread that wakes the window every refresh, even when idle. Application code cannot turn it off, so idle CPU will not reach zero.
+- When comparing memory with a WebView build, add up the `msedgewebview2.exe` child processes, not just the host process.
+- After a width change (resize or sidebar toggle) all block heights are measured again, which can take noticeable time on very large files.
 
 ## License
 
